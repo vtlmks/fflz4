@@ -799,9 +799,11 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 		uint8_t *input_limit = source + input_size - 18;
 		uint8_t *output_limit = destination + capacity - 32;
 #endif
-		uint8_t *last = NULL;
 #if FFLZ4__DEC_LOOKAHEAD
+		size_t last_match = SIZE_MAX - 11; // NOTE(peter): Before the first match, output - last_match is at least 12.
 		uint32_t fast_token = *read;
+#else
+		uint8_t *last = NULL;
 #endif
 
 		while(1) {
@@ -906,7 +908,11 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 				}
 
+#if FFLZ4__DEC_LOOKAHEAD
+				last_match = FFLZ4__DEC_OUTPUT_OFFSET(destination, output);
+#else
 				last = target;
+#endif
 
 				if(offset >= 32 && output_limit - output >= 32 && ((size_t)(output_limit - output) + 32) - match_length >= 31) {
 #if !defined(__clang__)
@@ -1002,8 +1008,10 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 #if FFLZ4__DEC_LOOKAHEAD
 			fast_token = *read; // NOTE(peter): Both literal paths leave at least one byte after the offset.
-#endif
+			last_match = FFLZ4__DEC_OUTPUT_OFFSET(destination, output);
+#else
 			last = target;
+#endif
 
 			if(offset >= 8) {
 				uint64_t first;
@@ -1092,12 +1100,14 @@ next_token:
 
 		}
 
+#if !FFLZ4__DEC_LOOKAHEAD
 		size_t last_match = SIZE_MAX - 11; // NOTE(peter): Before the first match, output - last_match is at least 12.
 
 		if(last) {
 			last_match = (size_t)(last - destination);
 
 		}
+#endif
 
 		return fflz4_decompress_tail(source, destination, input_size, capacity, (size_t)(read - source), FFLZ4__DEC_OUTPUT_OFFSET(destination, output), last_match, independent);
 
