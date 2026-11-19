@@ -1,0 +1,852 @@
+// Copyright (c) 2026 Peter Fors
+// SPDX-License-Identifier: MIT
+
+#ifndef FFLZ4_H_INCLUDED
+#define FFLZ4_H_INCLUDED
+
+#include <stdint.h>
+
+int fflz4_compress_bound(int input_size);
+int fflz4_compress_fast(const char *src, char *dst, int src_size, int dst_capacity, int acceleration);
+int fflz4_compress_default(const char *src, char *dst, int src_size, int dst_capacity);
+int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int dst_capacity);
+
+#endif
+
+#if defined(FFLZ4_IMPLEMENTATION) && !defined(FFLZ4_IMPLEMENTATION_INCLUDED)
+#define FFLZ4_IMPLEMENTATION_INCLUDED
+
+#include <stddef.h>
+#include <string.h>
+#include <immintrin.h>
+
+#define FFLZ4__MAX_INPUT_SIZE 0x7e000000
+#define FFLZ4__HASH_BITS 13
+#define FFLZ4__HASH_SIZE (1u << FFLZ4__HASH_BITS)
+
+static uint8_t fflz4__repeat_shuffle[6][32] = {
+	{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+	{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1 },
+	{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 },
+	{ 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1 },
+	{ 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1 },
+	{ 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3 }
+};
+
+static uint8_t fflz4__repeat_step[6] = { 32, 30, 32, 30, 30, 28 };
+
+// [=]===^=[ fflz4_compress_bound ]==================================================[=]
+int fflz4_compress_bound(int input_size) {
+	if(input_size < 0 || input_size > FFLZ4__MAX_INPUT_SIZE) {
+		return 0;
+	}
+
+	return input_size + input_size / 255 + 16;
+}
+
+// [=]===^=[ fflz4_hash_large ]======================================================[=]
+// NOTE(peter): The tagged table prioritizes matches that extend beyond four bytes.
+__attribute__((always_inline))
+static inline uint32_t fflz4_hash_large(char *src, uint32_t *word) {
+	uint64_t key;
+
+	memcpy(&key, src, sizeof(key));
+	*word = (uint32_t)key;
+	return (uint32_t)(((key << 24) * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
+
+}
+
+// [=]===^=[ fflz4_compress_block ]=================================================[=]
+__attribute__((always_inline))
+static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited, uint32_t tagged, uint32_t tagged_shift) {
+	uint16_t positions[FFLZ4__HASH_SIZE];
+	uint32_t entries[FFLZ4__HASH_SIZE];
+	size_t position = 1;
+	size_t anchor = 0;
+	size_t output = 0;
+	size_t search = 1;
+
+	if(input_size >= 13) {
+		size_t search_limit = input_size - 12;
+		size_t match_limit = input_size - 5;
+		uint32_t word;
+		uint32_t product;
+
+		if(tagged) {
+			memset(entries, 0, sizeof(entries));
+			product = fflz4_hash_large(src, &word);
+			entries[product >> (32 - FFLZ4__HASH_BITS)] = product << 16;
+
+		} else {
+			memset(positions, 0, sizeof(positions));
+
+		}
+
+		if(!tagged) {
+			memcpy(&word, src + position, sizeof(word));
+			product = word * 2654435761u;
+
+		}
+
+		while(position <= search_limit) {
+			if(tagged) {
+				product = fflz4_hash_large(src + position, &word);
+
+			}
+
+			uint32_t previous_word;
+			uint32_t previous;
+			size_t next_position = 0;
+			uint32_t next_word = 0;
+			uint32_t next_product = 0;
+			uint32_t hash = product >> (32 - FFLZ4__HASH_BITS);
+			uint32_t key = product << 16;
+
+			if(tagged) {
+				previous = entries[hash];
+				entries[hash] = key | (uint16_t)position;
+
+			} else {
+				previous = positions[hash];
+				positions[hash] = (uint16_t)position;
+
+			}
+
+			if(!tagged) {
+				next_position = position + (search++ >> 4) + (size_t)acceleration;
+
+				if(next_position <= search_limit) {
+					memcpy(&next_word, src + next_position, sizeof(next_word));
+					next_product = next_word * 2654435761u;
+
+				}
+			}
+
+			if(!tagged || (previous ^ key) <= UINT16_MAX) {
+				size_t candidate = (uint16_t)previous;
+
+				uint16_t offset = 1;
+
+				if(tagged) {
+					offset = (uint16_t)(position - candidate);
+					candidate = position - offset;
+
+				}
+
+				memcpy(&previous_word, src + candidate, sizeof(previous_word));
+
+				if(previous_word == word && offset) {
+					size_t literal_length;
+					size_t match_length = 4;
+					size_t match_code;
+					size_t extension;
+
+					while(position + match_length + 8 <= match_limit) {
+						uint64_t current_word;
+						uint64_t match_word;
+
+						memcpy(&current_word, src + position + match_length, sizeof(current_word));
+						memcpy(&match_word, src + candidate + match_length, sizeof(match_word));
+
+						if(current_word != match_word) {
+							match_length += (size_t)__builtin_ctzll(current_word ^ match_word) >> 3;
+							break;
+						}
+
+						match_length += 8;
+					}
+
+					while(position + match_length < match_limit && src[position + match_length] == src[candidate + match_length]) {
+						++match_length;
+					}
+
+					literal_length = position - anchor;
+					match_code = match_length - 4;
+
+					if(limited) {
+						size_t required = 1 + literal_length + 2;
+
+						required += literal_length >= 15 ? 1 + (literal_length - 15) / 255 : 0;
+						required += match_code >= 15 ? 1 + (match_code - 15) / 255 : 0;
+
+						if(required > capacity - output) {
+							return 0;
+						}
+					}
+
+					dst[output++] = (char)((literal_length < 15 ? literal_length : 15) << 4 | (match_code < 15 ? match_code : 15));
+
+					if(literal_length >= 15) {
+						extension = literal_length - 15;
+
+						if(extension >= 255) {
+							uint32_t count = (uint32_t)extension / 255;
+
+							memset(dst + output, 255, count);
+							output += count;
+							extension -= count * 255;
+
+						}
+
+						dst[output++] = (char)extension;
+					}
+
+					if(tagged && !limited) {
+						if(literal_length <= 8) {
+							memcpy(dst + output, src + anchor, 8);
+
+						} else if(literal_length <= 16) {
+							memcpy(dst + output, src + anchor, 8);
+							memcpy(dst + output + literal_length - 8, src + anchor + literal_length - 8, 8);
+
+						} else {
+							memcpy(dst + output, src + anchor, literal_length);
+
+						}
+
+						output += literal_length;
+
+					} else if(literal_length) {
+						if(literal_length <= 8 && (!limited || capacity - output >= 8)) {
+							uint64_t literal_word;
+
+							memcpy(&literal_word, src + anchor, 8);
+							memcpy(dst + output, &literal_word, 8);
+
+						} else if(literal_length > 8 && literal_length <= 16) {
+							uint64_t first;
+							uint64_t last;
+
+							memcpy(&first, src + anchor, 8);
+							memcpy(&last, src + anchor + literal_length - 8, 8);
+							memcpy(dst + output, &first, 8);
+							memcpy(dst + output + literal_length - 8, &last, 8);
+
+						} else {
+							memcpy(dst + output, src + anchor, literal_length);
+						}
+
+						output += literal_length;
+					}
+
+					uint16_t distance = (uint16_t)(position - candidate);
+
+					memcpy(dst + output, &distance, sizeof(distance));
+					output += sizeof(distance);
+
+					if(match_code >= 15) {
+						extension = match_code - 15;
+
+						if(extension >= 255) {
+							uint32_t count = (uint32_t)extension / 255;
+
+							memset(dst + output, 255, count);
+							output += count;
+							extension -= count * 255;
+
+						}
+
+						dst[output++] = (char)extension;
+					}
+
+					position += match_length;
+					anchor = position;
+					search = 1;
+
+					if(position <= search_limit) {
+						uint32_t previous_hash_word;
+
+						if(tagged) {
+							uint32_t previous_product = fflz4_hash_large(src + position - 1, &previous_hash_word);
+							uint32_t previous_hash = previous_product >> (32 - FFLZ4__HASH_BITS);
+
+							entries[previous_hash] = (previous_product << 16) | (uint16_t)(position - 1);
+
+						} else {
+							memcpy(&previous_hash_word, src + position - 1, sizeof(previous_hash_word));
+							uint32_t previous_product = previous_hash_word * 2654435761u;
+							uint32_t previous_hash = previous_product >> (32 - FFLZ4__HASH_BITS);
+
+							positions[previous_hash] = (uint16_t)(position - 1);
+
+						}
+
+						if(!tagged) {
+							memcpy(&word, src + position, sizeof(word));
+							product = word * 2654435761u;
+
+						}
+					}
+
+					continue;
+				}
+			}
+
+			if(tagged) {
+				position += (search++ >> tagged_shift) + (size_t)acceleration;
+
+			} else {
+				position = next_position;
+				word = next_word;
+				product = next_product;
+
+			}
+		}
+	}
+
+	size_t literal_length = input_size - anchor;
+
+	if(limited) {
+		size_t required = 1 + literal_length + (literal_length >= 15 ? 1 + (literal_length - 15) / 255 : 0);
+
+		if(required > capacity - output) {
+			return 0;
+		}
+	}
+
+	dst[output++] = (char)((literal_length < 15 ? literal_length : 15) << 4);
+
+	if(literal_length >= 15) {
+		size_t extension = literal_length - 15;
+
+		if(extension >= 255) {
+			uint32_t count = (uint32_t)extension / 255;
+
+			memset(dst + output, 255, count);
+			output += count;
+			extension -= count * 255;
+
+		}
+
+		dst[output++] = (char)extension;
+
+	}
+
+	if(literal_length) {
+		memcpy(dst + output, src + anchor, literal_length);
+		output += literal_length;
+	}
+
+	return (int)output;
+}
+
+// [=]===^=[ fflz4_compress_large ]===================================================[=]
+// NOTE(peter): Outlining the tagged paths keeps the small-block search loop compact.
+__attribute__((noinline))
+static int32_t fflz4_compress_large(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited) {
+	if(input_size <= 65536) {
+		if(acceleration == 1 && !limited) {
+			return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5);
+
+		}
+
+		return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 5);
+
+	}
+
+	if(acceleration == 1 && !limited) {
+		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4);
+
+	}
+
+	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 4);
+
+}
+
+// [=]===^=[ fflz4_compress_fast ]===================================================[=]
+int fflz4_compress_fast(const char *src, char *dst, int src_size, int dst_capacity, int acceleration) {
+	if(src_size < 0 || dst_capacity < 0 || src_size > FFLZ4__MAX_INPUT_SIZE || (src_size && !src) || !dst) {
+		return 0;
+
+	}
+
+	uint32_t limited = dst_capacity < src_size + src_size / 255 + 16;
+
+	if(acceleration <= 1 && !limited) {
+		if(src_size > 32768) {
+			return fflz4_compress_large((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0);
+
+		}
+
+		return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0, 0, 4);
+
+	}
+
+	uint32_t step = acceleration < 1 ? 1u : (uint32_t)acceleration;
+
+	if(step > 65537) {
+		step = 65537;
+
+	}
+
+	if(src_size > 32768) {
+		return fflz4_compress_large((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited);
+
+	}
+
+	return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited, 0, 4);
+
+}
+
+// [=]===^=[ fflz4_compress_default ]================================================[=]
+int fflz4_compress_default(const char *src, char *dst, int src_size, int dst_capacity) {
+	return fflz4_compress_fast(src, dst, src_size, dst_capacity, 1);
+}
+
+// [=]===^=[ fflz4_copy_match_exact ]===============================================[=]
+// NOTE(peter): Outlining exact copies keeps their branches outside the padded loop.
+__attribute__((noinline))
+static void fflz4_copy_match_exact(uint8_t *target, size_t offset, size_t length) {
+	uint8_t *match = target - offset;
+	uint8_t *end = target + length;
+
+	if(offset >= 32 && length >= 32) {
+		uint8_t *last = end - 32;
+
+		while(target < last) {
+			_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
+			target += 32;
+			match += 32;
+
+		}
+
+		_mm256_storeu_si256((__m256i *)last, _mm256_loadu_si256((__m256i *)(last - offset)));
+
+	} else if(offset >= 16 && length >= 16) {
+		uint8_t *last = end - 16;
+
+		while(target < last) {
+			_mm_storeu_si128((__m128i *)target, _mm_loadu_si128((__m128i *)match));
+			target += 16;
+			match += 16;
+
+		}
+
+		_mm_storeu_si128((__m128i *)last, _mm_loadu_si128((__m128i *)(last - offset)));
+
+	} else if(length >= 8) {
+		uint8_t *last = end - 8;
+
+		while(target < last) {
+			memcpy(target, match, 8);
+			target += 8;
+			match += 8;
+
+		}
+
+		memcpy(last, last - offset, 8);
+
+	} else {
+		memcpy(target, match, 4);
+		memcpy(end - 4, end - offset - 4, 4);
+
+	}
+}
+
+// [=]===^=[ fflz4_decompress_tail ]===============================================[=]
+__attribute__((noinline))
+static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, size_t capacity, size_t input, size_t output, size_t last_match, uint32_t independent) {
+	while(input < input_size) {
+		uint8_t token = src[input++];
+		size_t literal_length = token >> 4;
+
+		if(literal_length == 15) {
+			uint8_t extension;
+
+			do {
+				if(input == input_size) {
+					return -1;
+				}
+
+				extension = src[input++];
+				literal_length += extension;
+			} while(extension == 255);
+		}
+
+		if(literal_length > capacity - output || literal_length > input_size - input) {
+			return -1;
+		}
+
+		if(literal_length) {
+			uint8_t *literal_source = src + input;
+			uint8_t *literal_target = dst + output;
+			size_t remaining = literal_length;
+
+			if(literal_length < 15) {
+				if(remaining >= 8) {
+					uint64_t word;
+
+					memcpy(&word, literal_source, 8);
+					memcpy(literal_target, &word, 8);
+					literal_source += 8;
+					literal_target += 8;
+					remaining -= 8;
+				}
+
+				if(remaining >= 4) {
+					uint32_t word;
+
+					memcpy(&word, literal_source, 4);
+					memcpy(literal_target, &word, 4);
+					literal_source += 4;
+					literal_target += 4;
+					remaining -= 4;
+				}
+
+				if(remaining >= 2) {
+					uint16_t word;
+
+					memcpy(&word, literal_source, 2);
+					memcpy(literal_target, &word, 2);
+					literal_source += 2;
+					literal_target += 2;
+					remaining -= 2;
+				}
+
+				if(remaining) {
+					*literal_target = *literal_source;
+				}
+
+			} else if(independent && remaining <= 32 && capacity - output >= 32 && input_size - input >= 32) {
+				_mm256_storeu_si256((__m256i *)literal_target, _mm256_loadu_si256((__m256i *)literal_source));
+
+			} else if(independent) {
+				memcpy(literal_target, literal_source, literal_length);
+
+			} else {
+				memmove(literal_target, literal_source, literal_length);
+			}
+
+			input += literal_length;
+			output += literal_length;
+		}
+
+		if(input == input_size) {
+			if((output >= 5 && literal_length < 5) || output - last_match < 12) {
+				return -1;
+			}
+
+			return (int)output;
+		}
+
+		if(input_size - input < 2) {
+			return -1;
+		}
+
+		size_t offset = src[input] | (size_t)src[input + 1] << 8;
+		input += 2;
+
+		if(!offset || offset > output) {
+			return -1;
+		}
+
+		size_t match_length = (token & 15) + 4;
+
+		if((token & 15) == 15) {
+			uint8_t extension;
+
+			do {
+				if(input == input_size) {
+					return -1;
+				}
+
+				extension = src[input++];
+				match_length += extension;
+			} while(extension == 255);
+		}
+
+		if(match_length > capacity - output) {
+			return -1;
+		}
+
+		last_match = output;
+
+		uint8_t *target = dst + output;
+		uint8_t *match = target - offset;
+		size_t remaining = match_length;
+
+		if(offset >= 8) {
+			if(match_length <= offset && match_length <= 16) {
+				memcpy(target, match, match_length);
+
+			} else {
+				fflz4_copy_match_exact(target, offset, match_length);
+
+			}
+
+			output += match_length;
+			continue;
+
+		} else if(offset == 1 && remaining >= 32) {
+			memset(target, match[0], remaining);
+			remaining = 0;
+
+		} else if(remaining >= 32) {
+			uint64_t seed = 0;
+
+			for(size_t i = 0; i < offset; ++i) {
+				seed |= (uint64_t)match[i] << (i * 8);
+			}
+
+			__m256i pattern = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_cvtsi64_si128((int64_t)seed)), _mm256_loadu_si256((__m256i *)fflz4__repeat_shuffle[offset - 2]));
+			size_t step = fflz4__repeat_step[offset - 2];
+
+			while(remaining >= 32) {
+				_mm256_storeu_si256((__m256i *)target, pattern);
+				target += step;
+				remaining -= step;
+			}
+		}
+
+		while(remaining) {
+			*target = *(target - offset);
+			++target;
+			--remaining;
+
+		}
+
+		output += match_length;
+	}
+
+	return -1;
+
+}
+
+// [=]===^=[ fflz4_decompress_safe ]=================================================[=]
+int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int dst_capacity) {
+	if(compressed_size <= 0 || dst_capacity < 0 || !src || (dst_capacity && !dst)) {
+		return -1;
+	}
+
+	size_t input_size = (size_t)compressed_size;
+	size_t capacity = (size_t)dst_capacity;
+	uintptr_t source_address = (uintptr_t)src;
+	uintptr_t target_address = (uintptr_t)dst;
+	uint32_t independent = source_address < target_address ? target_address - source_address >= input_size : source_address - target_address >= capacity;
+
+	if(independent && input_size >= 18 && capacity >= 32) {
+		uint8_t *source = (uint8_t *)src;
+		uint8_t *destination = (uint8_t *)dst;
+		uint8_t *read = source;
+		uint8_t *write = destination;
+		uint8_t *input_limit = source + input_size - 18;
+		uint8_t *output_limit = destination + capacity - 32;
+		uint8_t *last = NULL;
+
+		while(1) {
+			__asm__("" : "+r"(input_limit), "+r"(output_limit)); // NOTE(peter): GCC otherwise reloads a loop bound from the stack.
+
+			if(read > input_limit || write > output_limit) {
+				break;
+
+			}
+
+			uint32_t fast_token = *read;
+			size_t literal_count = fast_token >> 4;
+			uint8_t *literal_start = read + 1;
+
+			if(fast_token < 240) {
+				_mm_storeu_si128((__m128i *)write, _mm_loadu_si128((__m128i *)literal_start));
+
+			} else {
+				uint8_t extension = *literal_start++;
+				literal_count += extension;
+
+				while(extension == 255) {
+					if(literal_start == input_limit + 18) {
+						return -1;
+
+					}
+
+					extension = *literal_start++;
+					literal_count += extension;
+
+				}
+
+				size_t input_left = (size_t)((input_limit + 18) - literal_start);
+				size_t output_left = (size_t)(output_limit - write) + 32;
+
+				if(literal_count >= input_left) {
+					if(literal_count != input_left || literal_count > output_left) {
+						return -1;
+
+					}
+
+					memcpy(write, literal_start, literal_count);
+					return (int)((size_t)(write - destination) + literal_count);
+
+				}
+
+				if(input_left - literal_count < 4 || literal_count + 64 > output_left) {
+					break;
+
+				}
+
+				if(literal_count <= 64 && (input_limit + 18) - literal_start >= 32) {
+					size_t tail = literal_count > 32 ? literal_count - 32 : 0;
+
+					_mm256_storeu_si256((__m256i *)write, _mm256_loadu_si256((__m256i *)literal_start));
+					_mm256_storeu_si256((__m256i *)(write + tail), _mm256_loadu_si256((__m256i *)(literal_start + tail)));
+
+				} else {
+					memcpy(write, literal_start, literal_count);
+
+				}
+			}
+
+			read = literal_start + literal_count;
+			write += literal_count;
+
+			uint16_t control;
+
+			memcpy(&control, read, sizeof(control));
+			size_t offset = control;
+			read += 2;
+
+			if((size_t)offset - 1 >= (size_t)(write - destination)) {
+				return -1;
+
+			}
+
+			size_t match_length = (fast_token & 15) + 4;
+			uint8_t *target = write;
+			uint8_t *match = target - offset;
+
+			if(match_length == 19) {
+				uint8_t extension;
+
+				do {
+					if(read == input_limit + 18) {
+						return -1;
+
+					}
+
+					extension = *read++;
+					match_length += extension;
+
+				} while(extension == 255);
+
+				if(match_length > (size_t)(output_limit - write) + 32) {
+					return -1;
+
+				}
+
+				last = write;
+
+				if(offset >= 32 && output_limit - write >= 32 && ((size_t)(output_limit - write) + 32) - match_length >= 31) {
+					uint8_t *end = target + match_length;
+
+					_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
+					_mm256_storeu_si256((__m256i *)(target + 32), _mm256_loadu_si256((__m256i *)(match + 32)));
+					target += 64;
+					match += 64;
+
+					while(target < end) {
+						_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
+						target += 32;
+						match += 32;
+
+					}
+
+				} else if(offset >= match_length) {
+					memcpy(target, match, match_length);
+
+				} else if(offset >= 8) {
+					fflz4_copy_match_exact(target, offset, match_length);
+
+				} else if(offset == 1) {
+					memset(target, match[0], match_length);
+
+				} else {
+					size_t remaining = match_length;
+
+					if(remaining >= 32) {
+						uint64_t seed = 0;
+
+						for(size_t i = 0; i < offset; ++i) {
+							seed |= (uint64_t)match[i] << (i * 8);
+						}
+
+						__m256i pattern = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_cvtsi64_si128((int64_t)seed)), _mm256_loadu_si256((__m256i *)fflz4__repeat_shuffle[offset - 2]));
+						size_t step = fflz4__repeat_step[offset - 2];
+
+						while(remaining >= 32) {
+							_mm256_storeu_si256((__m256i *)target, pattern);
+							target += step;
+							remaining -= step;
+
+						}
+
+						match = target - offset;
+
+					}
+
+					for(size_t i = 0; i < remaining; ++i) {
+						target[i] = match[i];
+
+					}
+				}
+
+				write += match_length;
+				continue;
+
+			}
+
+			last = write;
+
+			if(offset >= 8) {
+				uint64_t first;
+				uint64_t second;
+				uint16_t third;
+
+				memcpy(&first, match, 8);
+				memcpy(target, &first, 8);
+				memcpy(&second, match + 8, 8);
+				memcpy(target + 8, &second, 8);
+				memcpy(&third, match + 16, 2);
+				memcpy(target + 16, &third, 2);
+
+			} else if(offset == 1) {
+				uint64_t fill = (uint64_t)match[0] * 0x0101010101010101ULL;
+				uint16_t tail = (uint16_t)match[0] * 0x0101u;
+
+				memcpy(target, &fill, 8);
+				memcpy(target + 8, &fill, 8);
+				memcpy(target + 16, &tail, 2);
+
+			} else if((size_t)(target - destination) >= 8 && target <= output_limit) {
+				uint64_t seed;
+
+				memcpy(&seed, target - 8, 8);
+				seed >>= (8 - offset) * 8;
+				__m256i pattern = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_cvtsi64_si128((int64_t)seed)), _mm256_loadu_si256((__m256i *)fflz4__repeat_shuffle[offset - 2]));
+
+				_mm256_storeu_si256((__m256i *)target, pattern);
+
+			} else {
+				for(size_t i = 0; i < match_length; ++i) {
+					target[i] = match[i];
+
+				}
+			}
+
+			write += match_length;
+
+		}
+
+		size_t last_match = SIZE_MAX - 11; // NOTE(peter): Before the first match, output - last_match is at least 12.
+
+		if(last) {
+			last_match = (size_t)(last - destination);
+
+		}
+
+		return fflz4_decompress_tail(source, destination, input_size, capacity, (size_t)(read - source), (size_t)(write - destination), last_match, independent);
+
+	}
+
+	return fflz4_decompress_tail((uint8_t *)src, (uint8_t *)dst, input_size, capacity, 0, 0, SIZE_MAX - 11, independent);
+
+}
+
+#endif
