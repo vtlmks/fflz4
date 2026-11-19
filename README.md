@@ -32,6 +32,15 @@ Compile that file with AVX2 enabled, for example
 `cc -std=c99 -O2 -mavx2 -c fflz4.c`. Include `fflz4.h` normally wherever
 you call the library.
 
+GCC builds tuned for Zen 4 select a specialized decoder loop at compile
+time. Add `-mtune=znver4` when building for that CPU.
+
+Set `FFLZ4_LARGE_HASH_EXTRA_BITS` when compiling the implementation to choose
+the parser for inputs larger than 32 KiB. Use `0` for the default, `1` for the
+one-bit variant, or `3` for the throughput-first variant. For example, add
+`-DFFLZ4_LARGE_HASH_EXTRA_BITS=3` to the compile command. All three produce
+standard LZ4 blocks.
+
 - Use `fflz4_compress_bound` to size the compression buffer.
 - Use `fflz4_compress_default` to compress a block, or `fflz4_compress_fast`
   to set the acceleration. Both return the compressed byte count, or `0`

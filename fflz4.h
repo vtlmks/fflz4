@@ -20,6 +20,14 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 #include <string.h>
 #include <immintrin.h>
 
+#ifndef FFLZ4_LARGE_HASH_EXTRA_BITS
+#define FFLZ4_LARGE_HASH_EXTRA_BITS 0
+#endif
+
+#if FFLZ4_LARGE_HASH_EXTRA_BITS != 0 && FFLZ4_LARGE_HASH_EXTRA_BITS != 1 && FFLZ4_LARGE_HASH_EXTRA_BITS != 3
+#error FFLZ4_LARGE_HASH_EXTRA_BITS must be 0, 1, or 3
+#endif
+
 #define FFLZ4__MAX_INPUT_SIZE 0x7e000000
 #define FFLZ4__HASH_BITS 13
 #define FFLZ4__HASH_SIZE (1u << FFLZ4__HASH_BITS)
@@ -52,7 +60,7 @@ static inline uint32_t fflz4_hash_large(char *src, uint32_t *word) {
 
 	memcpy(&key, src, sizeof(key));
 	*word = (uint32_t)key;
-	return (uint32_t)(((key << 24) * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
+	return (uint32_t)(((key << (24 - FFLZ4_LARGE_HASH_EXTRA_BITS)) * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
 
 }
 
@@ -149,17 +157,63 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 						memcpy(&match_word, src + candidate + match_length, sizeof(match_word));
 
 						if(current_word != match_word) {
-							match_length += (size_t)__builtin_ctzll(current_word ^ match_word) >> 3;
+							uint64_t difference = current_word ^ match_word;
+
+#if defined(__clang__)
+							__asm__("" : "+r"(difference)); // NOTE(peter): Clang otherwise uses tzcnt to advance the matching loop.
+#endif
+							match_length += (size_t)__builtin_ctzll(difference) >> 3;
+#if FFLZ4_LARGE_HASH_EXTRA_BITS == 3
+
+							if(tagged) {
+								goto match_end;
+
+							}
+
+#endif
 							break;
 						}
 
 						match_length += 8;
+
+						if(tagged && __builtin_expect(match_length == 28, 0)) {
+							while(position + match_length + 32 <= match_limit) {
+								__m256i current = _mm256_loadu_si256((__m256i *)(src + position + match_length));
+								__m256i history = _mm256_loadu_si256((__m256i *)(src + candidate + match_length));
+								uint32_t equal = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(current, history));
+
+								if(equal != UINT32_MAX) {
+									uint32_t difference = ~equal;
+
+#if defined(__clang__)
+									__asm__("" : "+r"(difference));
+#endif
+									match_length += (size_t)__builtin_ctz(difference);
+									goto match_end;
+
+								}
+
+								match_length += 32;
+
+							}
+						}
 					}
 
 					while(position + match_length < match_limit && src[position + match_length] == src[candidate + match_length]) {
 						++match_length;
 					}
 
+				match_end:
+#if FFLZ4_LARGE_HASH_EXTRA_BITS
+					if(tagged && position > anchor && candidate) {
+						size_t back = src[position - 1] == src[candidate - 1];
+						position -= back;
+						candidate -= back;
+						match_length += back;
+
+					}
+
+#endif
 					literal_length = position - anchor;
 					match_code = match_length - 4;
 
@@ -393,10 +447,39 @@ int fflz4_compress_default(const char *src, char *dst, int src_size, int dst_cap
 	return fflz4_compress_fast(src, dst, src_size, dst_capacity, 1);
 }
 
+// [=]===^=[ fflz4_copy_match_repeat ]==============================================[=]
+__attribute__((noinline))
+static void fflz4_copy_match_repeat(uint8_t *target, size_t offset, size_t length) {
+	uint8_t *match = target - offset;
+	size_t window = length >= 8192 ? 2048 : 512;
+
+	if(offset < window) {
+		size_t covered = offset;
+
+		// NOTE(peter): Doubling the initialized prefix widens the repeat distance without changing its phase.
+		do {
+			memcpy(target, match, covered);
+			target += covered;
+			length -= covered;
+			covered += covered;
+
+		} while(covered < window);
+	}
+
+	__asm__ volatile("rep movsb" : "+D"(target), "+S"(match), "+c"(length) :: "memory");
+
+}
+
 // [=]===^=[ fflz4_copy_match_exact ]===============================================[=]
 // NOTE(peter): Outlining exact copies keeps their branches outside the padded loop.
 __attribute__((noinline))
 static void fflz4_copy_match_exact(uint8_t *target, size_t offset, size_t length) {
+	if(__builtin_expect(length >= 2048, 0)) {
+		fflz4_copy_match_repeat(target, offset, length);
+		return;
+
+	}
+
 	uint8_t *match = target - offset;
 	uint8_t *end = target + length;
 
@@ -443,6 +526,42 @@ static void fflz4_copy_match_exact(uint8_t *target, size_t offset, size_t length
 	}
 }
 
+// [=]===^=[ fflz4_copy_tiny ]======================================================[=]
+__attribute__((always_inline))
+static inline void fflz4_copy_tiny(uint8_t *dst, uint8_t *src, size_t length) {
+	if(length >= 8) {
+		uint64_t head;
+		uint64_t tail;
+
+		memcpy(&head, src, 8);
+		memcpy(&tail, src + length - 8, 8);
+		memcpy(dst, &head, 8);
+		memcpy(dst + length - 8, &tail, 8);
+
+	} else if(length >= 4) {
+		uint32_t head;
+		uint32_t tail;
+
+		memcpy(&head, src, 4);
+		memcpy(&tail, src + length - 4, 4);
+		memcpy(dst, &head, 4);
+		memcpy(dst + length - 4, &tail, 4);
+
+	} else if(length >= 2) {
+		uint16_t head;
+		uint16_t tail;
+
+		memcpy(&head, src, 2);
+		memcpy(&tail, src + length - 2, 2);
+		memcpy(dst, &head, 2);
+		memcpy(dst + length - 2, &tail, 2);
+
+	} else {
+		*dst = *src;
+
+	}
+}
+
 // [=]===^=[ fflz4_decompress_tail ]===============================================[=]
 __attribute__((noinline))
 static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, size_t capacity, size_t input, size_t output, size_t last_match, uint32_t independent) {
@@ -473,39 +592,7 @@ static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, 
 			size_t remaining = literal_length;
 
 			if(literal_length < 15) {
-				if(remaining >= 8) {
-					uint64_t word;
-
-					memcpy(&word, literal_source, 8);
-					memcpy(literal_target, &word, 8);
-					literal_source += 8;
-					literal_target += 8;
-					remaining -= 8;
-				}
-
-				if(remaining >= 4) {
-					uint32_t word;
-
-					memcpy(&word, literal_source, 4);
-					memcpy(literal_target, &word, 4);
-					literal_source += 4;
-					literal_target += 4;
-					remaining -= 4;
-				}
-
-				if(remaining >= 2) {
-					uint16_t word;
-
-					memcpy(&word, literal_source, 2);
-					memcpy(literal_target, &word, 2);
-					literal_source += 2;
-					literal_target += 2;
-					remaining -= 2;
-				}
-
-				if(remaining) {
-					*literal_target = *literal_source;
-				}
+				fflz4_copy_tiny(literal_target, literal_source, literal_length);
 
 			} else if(independent && remaining <= 32 && capacity - output >= 32 && input_size - input >= 32) {
 				_mm256_storeu_si256((__m256i *)literal_target, _mm256_loadu_si256((__m256i *)literal_source));
@@ -533,7 +620,9 @@ static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, 
 			return -1;
 		}
 
-		size_t offset = src[input] | (size_t)src[input + 1] << 8;
+		uint16_t offset;
+
+		memcpy(&offset, src + input, sizeof(offset));
 		input += 2;
 
 		if(!offset || offset > output) {
@@ -567,7 +656,7 @@ static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, 
 
 		if(offset >= 8) {
 			if(match_length <= offset && match_length <= 16) {
-				memcpy(target, match, match_length);
+				fflz4_copy_tiny(target, match, match_length);
 
 			} else {
 				fflz4_copy_match_exact(target, offset, match_length);
@@ -579,6 +668,10 @@ static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, 
 
 		} else if(offset == 1 && remaining >= 32) {
 			memset(target, match[0], remaining);
+			remaining = 0;
+
+		} else if(__builtin_expect(remaining >= 16384, 0)) {
+			fflz4_copy_match_repeat(target, offset, remaining);
 			remaining = 0;
 
 		} else if(remaining >= 32) {
@@ -612,6 +705,22 @@ static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, 
 
 }
 
+#if defined(__clang__)
+#define FFLZ4__DEC_EXPECT(condition, expected) __builtin_expect((condition), (expected))
+#define FFLZ4__DEC_OUTPUT_POINTER(base, position) ((base) + (position))
+#define FFLZ4__DEC_OUTPUT_OFFSET(base, position) (position)
+#else
+#define FFLZ4__DEC_EXPECT(condition, expected) (condition)
+#define FFLZ4__DEC_OUTPUT_POINTER(base, position) (position)
+#define FFLZ4__DEC_OUTPUT_OFFSET(base, position) ((size_t)((position) - (base)))
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
+#define FFLZ4__DEC_LOOKAHEAD 1
+#else
+#define FFLZ4__DEC_LOOKAHEAD 0
+#endif
+
 // [=]===^=[ fflz4_decompress_safe ]=================================================[=]
 int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int dst_capacity) {
 	if(compressed_size <= 0 || dst_capacity < 0 || !src || (dst_capacity && !dst)) {
@@ -627,26 +736,80 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 	if(independent && input_size >= 18 && capacity >= 32) {
 		uint8_t *source = (uint8_t *)src;
 		uint8_t *destination = (uint8_t *)dst;
+
+		if(FFLZ4__DEC_EXPECT(input_size > capacity && input_size >= 64 && *source >= 240, 0)) {
+			// NOTE(peter): Each full extension accounts for 255 output bytes and one input byte.
+			size_t extended_size = input_size + 239;
+			size_t extension_count = extended_size >> 8;
+			uint8_t final_byte = (uint8_t)extended_size;
+			size_t literal_size = input_size - extension_count - 1;
+
+			if(final_byte != 255 && source[extension_count] == final_byte && literal_size <= capacity) {
+				__m256i all_ones = _mm256_set1_epi8(-1);
+				uint8_t *prefix = source + 1;
+				uint8_t *last_extension = source + extension_count;
+
+				while(last_extension - prefix > 32) {
+					__m256i bytes = _mm256_loadu_si256((__m256i *)prefix);
+
+					if((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, all_ones)) != UINT32_MAX) {
+						break;
+
+					}
+
+					prefix += 32;
+
+				}
+
+				size_t remaining = (size_t)(last_extension - prefix);
+
+				if(remaining <= 32) {
+					__m256i bytes = _mm256_loadu_si256((__m256i *)prefix);
+					uint32_t equal = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, all_ones));
+					uint32_t needed = (uint32_t)((UINT64_C(1) << remaining) - 1);
+
+					if((equal & needed) == needed) {
+						memcpy(destination, last_extension + 1, literal_size);
+						return (int)literal_size;
+
+					}
+				}
+			}
+		}
+
 		uint8_t *read = source;
-		uint8_t *write = destination;
+#if defined(__clang__)
+		size_t output = 0;
+		uint8_t *input_limit = source + input_size - 18;
+		size_t output_limit = capacity - 32;
+#else
+		uint8_t *output = destination;
 		uint8_t *input_limit = source + input_size - 18;
 		uint8_t *output_limit = destination + capacity - 32;
+#endif
 		uint8_t *last = NULL;
+#if FFLZ4__DEC_LOOKAHEAD
+		uint32_t fast_token = *read;
+#endif
 
 		while(1) {
+#if !defined(__clang__)
 			__asm__("" : "+r"(input_limit), "+r"(output_limit)); // NOTE(peter): GCC otherwise reloads a loop bound from the stack.
+#endif
 
-			if(read > input_limit || write > output_limit) {
+			if(read > input_limit || output > output_limit) {
 				break;
 
 			}
 
+#if !FFLZ4__DEC_LOOKAHEAD
 			uint32_t fast_token = *read;
+#endif
 			size_t literal_count = fast_token >> 4;
 			uint8_t *literal_start = read + 1;
 
-			if(fast_token < 240) {
-				_mm_storeu_si128((__m128i *)write, _mm_loadu_si128((__m128i *)literal_start));
+			if(FFLZ4__DEC_EXPECT(fast_token < 240, 1)) {
+				_mm_storeu_si128((__m128i *)FFLZ4__DEC_OUTPUT_POINTER(destination, output), _mm_loadu_si128((__m128i *)literal_start));
 
 			} else {
 				uint8_t extension = *literal_start++;
@@ -664,7 +827,7 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 				}
 
 				size_t input_left = (size_t)((input_limit + 18) - literal_start);
-				size_t output_left = (size_t)(output_limit - write) + 32;
+				size_t output_left = (size_t)(output_limit - output) + 32;
 
 				if(literal_count >= input_left) {
 					if(literal_count != input_left || literal_count > output_left) {
@@ -672,8 +835,8 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 					}
 
-					memcpy(write, literal_start, literal_count);
-					return (int)((size_t)(write - destination) + literal_count);
+					memcpy(FFLZ4__DEC_OUTPUT_POINTER(destination, output), literal_start, literal_count);
+					return (int)(FFLZ4__DEC_OUTPUT_OFFSET(destination, output) + literal_count);
 
 				}
 
@@ -685,17 +848,17 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 				if(literal_count <= 64 && (input_limit + 18) - literal_start >= 32) {
 					size_t tail = literal_count > 32 ? literal_count - 32 : 0;
 
-					_mm256_storeu_si256((__m256i *)write, _mm256_loadu_si256((__m256i *)literal_start));
-					_mm256_storeu_si256((__m256i *)(write + tail), _mm256_loadu_si256((__m256i *)(literal_start + tail)));
+					_mm256_storeu_si256((__m256i *)FFLZ4__DEC_OUTPUT_POINTER(destination, output), _mm256_loadu_si256((__m256i *)literal_start));
+					_mm256_storeu_si256((__m256i *)(FFLZ4__DEC_OUTPUT_POINTER(destination, output) + tail), _mm256_loadu_si256((__m256i *)(literal_start + tail)));
 
 				} else {
-					memcpy(write, literal_start, literal_count);
+					memcpy(FFLZ4__DEC_OUTPUT_POINTER(destination, output), literal_start, literal_count);
 
 				}
 			}
 
 			read = literal_start + literal_count;
-			write += literal_count;
+			output += literal_count;
 
 			uint16_t control;
 
@@ -703,16 +866,16 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 			size_t offset = control;
 			read += 2;
 
-			if((size_t)offset - 1 >= (size_t)(write - destination)) {
+			if((size_t)offset - 1 >= FFLZ4__DEC_OUTPUT_OFFSET(destination, output)) {
 				return -1;
 
 			}
 
 			size_t match_length = (fast_token & 15) + 4;
-			uint8_t *target = write;
+			uint8_t *target = FFLZ4__DEC_OUTPUT_POINTER(destination, output);
 			uint8_t *match = target - offset;
 
-			if(match_length == 19) {
+			if(FFLZ4__DEC_EXPECT(match_length == 19, 0)) {
 				uint8_t extension;
 
 				do {
@@ -726,14 +889,27 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 				} while(extension == 255);
 
-				if(match_length > (size_t)(output_limit - write) + 32) {
+				if(match_length > (size_t)(output_limit - output) + 32) {
 					return -1;
 
 				}
 
-				last = write;
+				last = target;
 
-				if(offset >= 32 && output_limit - write >= 32 && ((size_t)(output_limit - write) + 32) - match_length >= 31) {
+				if(offset >= 32 && output_limit - output >= 32 && ((size_t)(output_limit - output) + 32) - match_length >= 31) {
+#if !defined(__clang__)
+					if(__builtin_expect(match_length >= 2048 && offset < 256, 0)) { // NOTE(peter): Dispatch before vector setup preserves GCC's short-match loop.
+						fflz4_copy_match_repeat(target, offset, match_length);
+						output += match_length;
+#if FFLZ4__DEC_LOOKAHEAD
+						goto next_token;
+#else
+						continue;
+#endif
+
+					}
+#endif
+
 					uint8_t *end = target + match_length;
 
 					_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
@@ -741,11 +917,24 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 					target += 64;
 					match += 64;
 
-					while(target < end) {
-						_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
-						target += 32;
-						match += 32;
+					if(target < end) {
+#if defined(__clang__)
+						uint32_t use_exact_copy = __builtin_expect(match_length >= 2112, 0);
+#else
+						uint32_t use_exact_copy = 0;
+#endif
 
+						if(use_exact_copy) {
+							fflz4_copy_match_repeat(target, offset, match_length - 64);
+
+						} else {
+							do {
+								_mm256_storeu_si256((__m256i *)target, _mm256_loadu_si256((__m256i *)match));
+								target += 32;
+								match += 32;
+
+							} while(target < end);
+						}
 					}
 
 				} else if(offset >= match_length) {
@@ -756,6 +945,9 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 				} else if(offset == 1) {
 					memset(target, match[0], match_length);
+
+				} else if(__builtin_expect(match_length >= 16384, 0)) {
+					fflz4_copy_match_repeat(target, offset, match_length);
 
 				} else {
 					size_t remaining = match_length;
@@ -787,22 +979,31 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 					}
 				}
 
-				write += match_length;
+				output += match_length;
+#if FFLZ4__DEC_LOOKAHEAD
+				goto next_token;
+#else
 				continue;
+#endif
 
 			}
 
-			last = write;
+#if FFLZ4__DEC_LOOKAHEAD
+			fast_token = *read; // NOTE(peter): Both literal paths leave at least one byte after the offset.
+#endif
+			last = target;
 
 			if(offset >= 8) {
 				uint64_t first;
 				uint64_t second;
-				uint16_t third;
 
 				memcpy(&first, match, 8);
 				memcpy(target, &first, 8);
 				memcpy(&second, match + 8, 8);
 				memcpy(target + 8, &second, 8);
+
+				uint16_t third;
+
 				memcpy(&third, match + 16, 2);
 				memcpy(target + 16, &third, 2);
 
@@ -814,7 +1015,8 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 				memcpy(target + 8, &fill, 8);
 				memcpy(target + 16, &tail, 2);
 
-			} else if((size_t)(target - destination) >= 8 && target <= output_limit) {
+#if defined(__clang__)
+			} else if((size_t)(target - destination) >= 8 && output <= output_limit) {
 				uint64_t seed;
 
 				memcpy(&seed, target - 8, 8);
@@ -829,8 +1031,35 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 				}
 			}
+#else
+			} else {
+				__m128i bytes = _mm_loadu_si128((__m128i *)match);
+				__m128i mask = _mm_loadu_si128((__m128i *)fflz4__repeat_shuffle[offset - 2]);
+				__m128i pattern = _mm_shuffle_epi8(bytes, mask);
 
-			write += match_length;
+				_mm_storeu_si128((__m128i *)target, pattern);
+
+				if(match_length > 16) {
+					uint16_t tail;
+
+					memcpy(&tail, match + 16, 2);
+					memcpy(target + 16, &tail, 2);
+
+				}
+			}
+#endif
+
+			output += match_length;
+#if FFLZ4__DEC_LOOKAHEAD
+			continue;
+next_token:
+			if(read == input_limit + 18) {
+				break;
+
+			}
+
+			fast_token = *read;
+#endif
 
 		}
 
@@ -841,12 +1070,17 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 		}
 
-		return fflz4_decompress_tail(source, destination, input_size, capacity, (size_t)(read - source), (size_t)(write - destination), last_match, independent);
+		return fflz4_decompress_tail(source, destination, input_size, capacity, (size_t)(read - source), FFLZ4__DEC_OUTPUT_OFFSET(destination, output), last_match, independent);
 
 	}
 
 	return fflz4_decompress_tail((uint8_t *)src, (uint8_t *)dst, input_size, capacity, 0, 0, SIZE_MAX - 11, independent);
 
 }
+
+#undef FFLZ4__DEC_EXPECT
+#undef FFLZ4__DEC_OUTPUT_POINTER
+#undef FFLZ4__DEC_OUTPUT_OFFSET
+#undef FFLZ4__DEC_LOOKAHEAD
 
 #endif
