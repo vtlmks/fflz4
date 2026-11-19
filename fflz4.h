@@ -562,6 +562,18 @@ static inline void fflz4_copy_tiny(uint8_t *dst, uint8_t *src, size_t length) {
 	}
 }
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver5__)
+static uint8_t fflz4__short_match_shuffle[7][16] = {
+	{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+	{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0 },
+	{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 },
+	{ 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0 },
+	{ 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3 },
+	{ 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1 },
+};
+#endif
+
 // [=]===^=[ fflz4_decompress_tail ]===============================================[=]
 __attribute__((noinline))
 static int fflz4_decompress_tail(uint8_t *src, uint8_t *dst, size_t input_size, size_t capacity, size_t input, size_t output, size_t last_match, uint32_t independent) {
@@ -1007,6 +1019,22 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 				memcpy(&third, match + 16, 2);
 				memcpy(target + 16, &third, 2);
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver5__)
+			} else {
+				__m128i bytes = _mm_loadu_si128((__m128i *)match);
+				__m128i mask = _mm_loadu_si128((__m128i *)fflz4__short_match_shuffle[offset - 1]);
+				__m128i pattern = _mm_shuffle_epi8(bytes, mask);
+				uint16_t tail;
+
+				_mm_storeu_si128((__m128i *)target, pattern);
+				memcpy(&tail, match + 16 - (offset == 1), sizeof(tail)); // NOTE(peter): Offset one would otherwise read the unwritten byte at target[16].
+
+				if(match_length > 16) {
+					memcpy(target + 16, &tail, sizeof(tail));
+
+				}
+			}
+#else
 			} else if(offset == 1) {
 				uint64_t fill = (uint64_t)match[0] * 0x0101010101010101ULL;
 				uint16_t tail = (uint16_t)match[0] * 0x0101u;
@@ -1047,6 +1075,7 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 
 				}
 			}
+#endif
 #endif
 
 			output += match_length;
