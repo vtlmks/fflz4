@@ -191,7 +191,11 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 
 				uint16_t offset = 1;
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver5__) && FFLZ4_LARGE_HASH_EXTRA_BITS == 0
+				if(tagged && !short_positions && tagged_shift != 5) { // NOTE(peter): The 64 KiB path stores absolute positions.
+#else
 				if(tagged && !short_positions) {
+#endif
 					offset = (uint16_t)(position - candidate);
 					candidate = position - offset;
 
@@ -535,7 +539,11 @@ __attribute__((noinline))
 static int32_t fflz4_compress_large(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited) {
 #if !(defined(__clang__) && FFLZ4_LARGE_HASH_EXTRA_BITS == 0)
 	if(input_size <= 65536) {
+#if defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver5__) && FFLZ4_LARGE_HASH_EXTRA_BITS == 0
+		if(__builtin_expect(acceleration == 1 && !limited, 1)) {
+#else
 		if(acceleration == 1 && !limited) {
+#endif
 			return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5, 0);
 
 		}
