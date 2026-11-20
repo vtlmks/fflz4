@@ -41,6 +41,19 @@ static uint8_t fflz4__repeat_shuffle[6][32] = {
 	{ 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3 }
 };
 
+#if FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
+static uint8_t fflz4__compress_header[8][16] = {
+	{ 128, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 2, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 2, 3, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 2, 3, 4, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 2, 3, 4, 5, 14, 15, 128, 128, 128, 128, 128, 128, 128 },
+	{ 128, 0, 1, 2, 3, 4, 5, 6, 14, 15, 128, 128, 128, 128, 128, 128 },
+};
+#endif
+
 static uint8_t fflz4__repeat_step[6] = { 32, 30, 32, 30, 30, 28 };
 
 // [=]===^=[ fflz4_compress_bound ]==================================================[=]
@@ -282,6 +295,22 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 						}
 					}
 
+#if FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
+					if(split_table && !limited && literal_length <= 7 && match_code < 15) {
+						__m128i bytes = _mm_loadl_epi64((__m128i *)(src + anchor));
+						__m128i shuffle = _mm_loadu_si128((__m128i *)fflz4__compress_header[literal_length]);
+						uint16_t distance = (uint16_t)(position - candidate);
+						uint32_t token = (uint32_t)((literal_length << 4) | match_code);
+						bytes = _mm_insert_epi16(bytes, distance, 7);
+						bytes = _mm_or_si128(_mm_shuffle_epi8(bytes, shuffle), _mm_cvtsi32_si128((int32_t)token));
+
+						_mm_storeu_si128((__m128i *)(dst + output), bytes); // NOTE(peter): The compression bound leaves 16 bytes beyond any emitted prefix.
+						output += literal_length + 3;
+						goto emitted;
+
+					}
+#endif
+
 					dst[output++] = (char)((literal_length < 15 ? literal_length : 15) << 4 | (match_code < 15 ? match_code : 15));
 
 					if(literal_length >= 15) {
@@ -357,6 +386,9 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 						dst[output++] = (char)extension;
 					}
 
+#if FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
+				emitted:
+#endif
 					position += match_length;
 					anchor = position;
 					search = 1;
