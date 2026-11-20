@@ -1192,7 +1192,18 @@ int fflz4_decompress_safe(const char *src, char *dst, int compressed_size, int d
 			last = target;
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__tune_znver4__) || defined(__tune_znver5__))
+			if(__builtin_expect(offset >= match_length, 1)) {
+				uint16_t tail;
+
+				memcpy(&tail, match + 16, sizeof(tail)); // NOTE(peter): Any overlap beyond the match only affects padding.
+				_mm_storeu_si128((__m128i *)target, _mm_loadu_si128((__m128i *)match));
+				memcpy(target + 16, &tail, sizeof(tail));
+
+			} else if(offset >= 8) {
+#else
 			if(offset >= 8) {
+#endif
 				uint64_t first;
 				uint64_t second;
 
