@@ -170,6 +170,13 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 
 							}
 
+#elif FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
+
+							if(tagged && tagged_shift == 4) {
+								goto match_end;
+
+							}
+
 #endif
 							break;
 						}
