@@ -1,0 +1,17 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -1469,7 +1469,12 @@ int LZ4_compress_fast(const char* src, char* dest, int srcSize, int dstCapacity,
+     LZ4_stream_t ctx;
+     LZ4_stream_t* const ctxPtr = &ctx;
+ #endif
+-    result = LZ4_compress_fast_extState(ctxPtr, src, dest, srcSize, dstCapacity, acceleration);
++    if ((acceleration == 1) && (srcSize < LZ4_64Klimit) && (dstCapacity >= LZ4_compressBound(srcSize))) {
++        LZ4_stream_t_internal* const cctx = &LZ4_initStream(ctxPtr, sizeof(*ctxPtr))->internal_donotuse;
++        result = LZ4_compress_generic(cctx, src, dest, srcSize, NULL, 0, notLimited, byU16, noDict, noDictIssue, 1);
++    } else {
++        result = LZ4_compress_fast_extState(ctxPtr, src, dest, srcSize, dstCapacity, acceleration);
++    }
+ 
+ #if (LZ4_HEAPMODE)
+     FREEMEM(ctxPtr);

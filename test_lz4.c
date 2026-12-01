@@ -118,7 +118,7 @@ static uint32_t verify_file(char *path) {
 // [=]===^=[ main ]=========================================================[=]
 int main(int argc, char **argv) {
 	uint32_t sizes[] = { 0, 1, 15, 16, 17, 4095, 4096, 4097, 16384, 65536, 262144 };
-	for(uint32_t mode = 0; mode < 3; ++mode) {
+	for(uint32_t mode = 0; mode < 4; ++mode) {
 		uint64_t state = 0x4d595df4d0f33173;
 		for(size_t i = 0; i < sizeof(input); ++i) {
 			if(mode == 0) {
@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
 				state ^= state >> 12;
 				state ^= state << 25;
 				state ^= state >> 27;
-				input[i] = (uint8_t)((state * 0x2545f4914f6cdd1d) >> 56);
+				input[i] = mode == 3 && (i & 1) ? 7 : (uint8_t)((state * 0x2545f4914f6cdd1d) >> 56);
 			}
 		}
 

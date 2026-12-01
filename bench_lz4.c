@@ -51,9 +51,11 @@ int main(int argc, char **argv) {
 	}
 
 	char *end;
+	uint32_t whole = strcmp(argv[3], "whole") == 0;
 	uint64_t block_size = strtoull(argv[3], &end, 10);
-	if(end == argv[3] || *end != 0 || (block_size != 4096 && block_size != 16384 && block_size != 65536 && block_size != 262144)) {
-		fprintf(stderr, "BLOCK_SIZE must be 4096, 16384, 65536, or 262144\n");
+
+	if(!whole && (end == argv[3] || *end != 0 || (block_size != 4096 && block_size != 16384 && block_size != 65536 && block_size != 262144))) {
+		fprintf(stderr, "BLOCK_SIZE must be 4096, 16384, 65536, 262144, or whole\n");
 		return 1;
 	}
 
@@ -70,6 +72,19 @@ int main(int argc, char **argv) {
 			long file_length = ftell(file);
 			if(file_length > 0 && fseek(file, 0, SEEK_SET) == 0) {
 				size_t length = (size_t)file_length;
+
+				if(whole) {
+					if(length > 0x7e000000u) {
+						fprintf(stderr, "Input exceeds the LZ4 block size limit\n");
+						fclose(file);
+						return 1;
+
+					}
+
+					block_size = length;
+
+				}
+
 				size_t block_count = (length + block_size - 1) / block_size;
 				size_t bound = (size_t)BENCH_COMPRESS_BOUND((int)block_size);
 				if(block_count <= SIZE_MAX / bound && block_count <= SIZE_MAX / sizeof(struct block)) {
@@ -145,7 +160,7 @@ int main(int argc, char **argv) {
 													sink = check;
 													double seconds = (double)(finish.tv_sec - start.tv_sec) + (double)(finish.tv_nsec - start.tv_nsec) / 1000000000.0;
 													double megabytes = (double)length * (double)iterations / 1000000.0;
-													printf("mode=%s file=%s block=%llu acceleration=%u input=%zu ratio=%.3f iterations=%llu seconds=%.6f MB/s=%.1f check=%llu\n", argv[1], argv[2], (unsigned long long)block_size, BENCH_ACCELERATION, length, (double)length / (double)total_compressed, (unsigned long long)iterations, seconds, megabytes / seconds, (unsigned long long)sink);
+													printf("mode=%s file=%s block=%llu acceleration=%u input=%zu ratio=%.3f iterations=%llu seconds=%.6f MB/s=%.1f packed=%zu check=%llu\n", argv[1], argv[2], (unsigned long long)block_size, BENCH_ACCELERATION, length, (double)length / (double)total_compressed, (unsigned long long)iterations, seconds, megabytes / seconds, total_compressed, (unsigned long long)sink);
 													exit_code = 0;
 												} else {
 													perror("clock_gettime");

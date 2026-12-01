@@ -68,18 +68,18 @@ int fflz4_compress_bound(int input_size) {
 // [=]===^=[ fflz4_hash_large ]======================================================[=]
 // NOTE(peter): The tagged table prioritizes matches that extend beyond four bytes.
 __attribute__((always_inline))
-static inline uint32_t fflz4_hash_large(char *src, uint32_t *word) {
+static inline uint32_t fflz4_hash_large(char *src, uint32_t *word, uint32_t extra_bits) {
 	uint64_t key;
 
 	memcpy(&key, src, sizeof(key));
 	*word = (uint32_t)key;
-	return (uint32_t)(((key << (24 - FFLZ4_LARGE_HASH_EXTRA_BITS)) * UINT64_C(0x9e3779b97f4a7c15)) >> 32);
+	return (uint32_t)((key * (UINT64_C(0x9e3779b97f4a7c15) << (24 - extra_bits))) >> 32);
 
 }
 
 // [=]===^=[ fflz4_compress_block ]=================================================[=]
 __attribute__((always_inline))
-static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited, uint32_t tagged, uint32_t tagged_shift, uint32_t split_table) {
+static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited, uint32_t tagged, uint32_t tagged_shift, uint32_t split_table, uint32_t extra_bits) {
 	uint32_t short_positions = 0;
 
 #if defined(__clang__) && FFLZ4_LARGE_HASH_EXTRA_BITS == 0
@@ -110,19 +110,19 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 		if(split_table) {
 			memset(positions, 0, sizeof(positions));
 			memset(tags, 0, sizeof(tags));
-			product = fflz4_hash_large(src, &word);
+			product = fflz4_hash_large(src, &word, extra_bits);
 			tags[product >> (32 - FFLZ4__HASH_BITS)] = (uint8_t)(product >> (mask_tag_miss ? 8 : 0));
 
 		} else if(tagged && !short_positions) {
 			memset(entries, 0, sizeof(entries));
-			product = fflz4_hash_large(src, &word);
+			product = fflz4_hash_large(src, &word, extra_bits);
 			entries[product >> (32 - FFLZ4__HASH_BITS)] = product << 16;
 
 		} else {
 			memset(positions, 0, sizeof(positions));
 
 			if(short_positions) {
-				product = fflz4_hash_large(src, &word);
+				product = fflz4_hash_large(src, &word, extra_bits);
 				initial_hash = product >> (32 - FFLZ4__HASH_BITS);
 
 			}
@@ -136,7 +136,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 
 		while(position <= search_limit) {
 			if(tagged) {
-				product = fflz4_hash_large(src + position, &word);
+				product = fflz4_hash_large(src + position, &word, extra_bits);
 
 			}
 
@@ -233,7 +233,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 
 #elif FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
 
-							if(tagged && tagged_shift == 4) {
+							if(tagged && tagged_shift == 4 && !extra_bits) {
 								goto match_end;
 
 							}
@@ -277,7 +277,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 					}
 
 				match_end:
-					if(tagged && (FFLZ4_LARGE_HASH_EXTRA_BITS || short_positions) && position > anchor && candidate) {
+					if(tagged && (extra_bits || short_positions) && position > anchor && candidate) {
 						size_t back = src[position - 1] == src[candidate - 1];
 						position -= back;
 						candidate -= back;
@@ -401,7 +401,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 						uint32_t previous_hash_word;
 
 						if(tagged) {
-							uint32_t previous_product = fflz4_hash_large(src + position - 1, &previous_hash_word);
+							uint32_t previous_product = fflz4_hash_large(src + position - 1, &previous_hash_word, extra_bits);
 							uint32_t previous_hash = previous_product >> (32 - FFLZ4__HASH_BITS);
 
 							if(split_table) {
@@ -490,29 +490,60 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 __attribute__((noinline))
 static int32_t fflz4_compress_short_tagged(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited) {
 	if(acceleration == 1 && !limited) {
-		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5, 0);
+		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 	}
 
-	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 5, 0);
+	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 5, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 }
 
 #endif
 
 #if FFLZ4_LARGE_HASH_EXTRA_BITS == 0
-// [=]===^=[ fflz4_sample_sparse ]=====================================================[=]
+enum fflz4_block_mode {
+	FFLZ4_BLOCK_SPLIT,
+	FFLZ4_BLOCK_PACKED,
+	FFLZ4_BLOCK_ONE_BIT
+};
+
+// [=]===^=[ fflz4_sample_block ]=====================================================[=]
 __attribute__((always_inline))
-static inline uint32_t fflz4_sample_sparse(char *source) {
+static inline enum fflz4_block_mode fflz4_sample_block(char *source, uint32_t detect_lane) {
 	__m256i first = _mm256_loadu_si256((__m256i *)source);
 	__m256i second = _mm256_loadu_si256((__m256i *)(source + 64));
+
+	if(detect_lane) {
+		uint32_t first_equal = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(first, _mm256_srli_si256(first, 2)));
+		uint32_t second_equal = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(second, _mm256_srli_si256(second, 2)));
+		uint32_t even = __builtin_popcount(first_equal & 0x15551555u) + __builtin_popcount(second_equal & 0x15551555u);
+		uint32_t odd = __builtin_popcount(first_equal & 0x2aaa2aaau) + __builtin_popcount(second_equal & 0x2aaa2aaau);
+
+		if((even >= 18 && odd <= 4) || (odd >= 18 && even <= 4)) {
+			return FFLZ4_BLOCK_ONE_BIT;
+
+		}
+	}
+
 	uint32_t high = (uint32_t)__builtin_popcount((uint32_t)_mm256_movemask_epi8(first)) + (uint32_t)__builtin_popcount((uint32_t)_mm256_movemask_epi8(second));
 
 	first = _mm256_cmpeq_epi8(first, _mm256_srli_si256(first, 1));
 	second = _mm256_cmpeq_epi8(second, _mm256_srli_si256(second, 1));
 
 	uint32_t repeat = (uint32_t)__builtin_popcount((uint32_t)_mm256_movemask_epi8(first)) + (uint32_t)__builtin_popcount((uint32_t)_mm256_movemask_epi8(second));
-	return high >= 18 && high <= 46 && repeat < 3;
+	return high >= 18 && high <= 46 && repeat < 3 ? FFLZ4_BLOCK_PACKED : FFLZ4_BLOCK_SPLIT;
+
+}
+
+// [=]===^=[ fflz4_compress_one_bit ]================================================[=]
+__attribute__((noinline))
+static int32_t fflz4_compress_one_bit(char *src, char *dst, size_t input_size, size_t capacity, uint32_t limited) {
+	if(limited) {
+		return fflz4_compress_block(src, dst, input_size, capacity, 1, 1, 1, 4, 0, 1);
+
+	}
+
+	return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4, 0, 1);
 
 }
 
@@ -520,11 +551,11 @@ static inline uint32_t fflz4_sample_sparse(char *source) {
 __attribute__((noinline, aligned(64), section(".text.fflz4_split")))
 static int32_t fflz4_compress_split(char *src, char *dst, size_t input_size, size_t capacity, uint32_t acceleration, uint32_t limited) {
 	if(acceleration == 1 && !limited) {
-		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4, 1);
+		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4, 1, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 	}
 
-	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 4, 1);
+	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 4, 1, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 }
 
@@ -544,21 +575,21 @@ static int32_t fflz4_compress_large(char *src, char *dst, size_t input_size, siz
 #else
 		if(acceleration == 1 && !limited) {
 #endif
-			return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5, 0);
+			return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 5, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 		}
 
-		return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 5, 0);
+		return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 5, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 	}
 #endif
 
 	if(acceleration == 1 && !limited) {
-		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4, 0);
+		return fflz4_compress_block(src, dst, input_size, capacity, 1, 0, 1, 4, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 	}
 
-	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 4, 0);
+	return fflz4_compress_block(src, dst, input_size, capacity, acceleration, limited, 1, 4, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 }
 
@@ -580,16 +611,23 @@ int fflz4_compress_fast(const char *src, char *dst, int src_size, int dst_capaci
 			}
 #endif
 #if FFLZ4_LARGE_HASH_EXTRA_BITS == 0
-			if(src_size > 65536 && !fflz4_sample_sparse((char *)src)) {
-				return fflz4_compress_split((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0);
+			if(src_size > 65536) {
+				enum fflz4_block_mode mode = fflz4_sample_block((char *)src, 1);
 
+				if(mode == FFLZ4_BLOCK_ONE_BIT) {
+					return fflz4_compress_one_bit((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 0);
+
+				} else if(mode == FFLZ4_BLOCK_SPLIT) {
+					return fflz4_compress_split((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0);
+
+				}
 			}
 #endif
 			return fflz4_compress_large((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0);
 
 		}
 
-		return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0, 0, 4, 0);
+		return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, 1, 0, 0, 4, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 	}
 
@@ -608,16 +646,23 @@ int fflz4_compress_fast(const char *src, char *dst, int src_size, int dst_capaci
 		}
 #endif
 #if FFLZ4_LARGE_HASH_EXTRA_BITS == 0
-		if(src_size > 65536 && !fflz4_sample_sparse((char *)src)) {
-			return fflz4_compress_split((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited);
+		if(src_size > 65536) {
+			enum fflz4_block_mode mode = fflz4_sample_block((char *)src, step == 1);
 
+			if(mode == FFLZ4_BLOCK_ONE_BIT) {
+				return fflz4_compress_one_bit((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, limited);
+
+			} else if(mode == FFLZ4_BLOCK_SPLIT) {
+				return fflz4_compress_split((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited);
+
+			}
 		}
 #endif
 		return fflz4_compress_large((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited);
 
 	}
 
-	return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited, 0, 4, 0);
+	return fflz4_compress_block((char *)src, dst, (size_t)src_size, (size_t)dst_capacity, step, limited, 0, 4, 0, FFLZ4_LARGE_HASH_EXTRA_BITS);
 
 }
 
