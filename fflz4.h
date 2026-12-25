@@ -224,8 +224,21 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 #else
 				if(tagged && !short_positions) {
 #endif
+#if defined(__clang__)
+					if(split_table) {
+						uint32_t distance = (uint32_t)position - (uint32_t)candidate;
+						offset = (uint16_t)distance;
+						candidate += distance & 0xffff0000u; // NOTE(peter): Borrow selects the previous 64 KiB window when the saved position is ahead of the current low word.
+
+					} else {
+						offset = (uint16_t)(position - candidate);
+						candidate = position - offset;
+
+					}
+#else
 					offset = (uint16_t)(position - candidate);
 					candidate = position - offset;
+#endif
 
 				}
 
