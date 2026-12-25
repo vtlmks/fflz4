@@ -347,6 +347,16 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 					literal_length = position - anchor;
 					match_code = match_length - 4;
 
+					if(short_positions && limited && !literal_length && match_code < 15 && capacity - output >= 4) {
+						uint32_t distance = (uint16_t)(position - candidate);
+						uint32_t sequence = (distance << 8) | (uint32_t)match_code;
+
+						memcpy(dst + output, &sequence, sizeof(sequence));
+						output += 3;
+						goto emitted;
+
+					}
+
 					if(limited) {
 						size_t required = 1 + literal_length + 2;
 
@@ -449,9 +459,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 						dst[output++] = (char)extension;
 					}
 
-#if FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && defined(__GNUC__) && !defined(__clang__) && defined(__tune_znver4__)
 				emitted:
-#endif
 					position += match_length;
 					anchor = position;
 					search = 1;
@@ -600,7 +608,12 @@ static inline enum fflz4_block_mode fflz4_sample_block(char *source, uint32_t de
 }
 
 // [=]===^=[ fflz4_compress_one_bit ]================================================[=]
+// NOTE(peter): Keep the one-bit loop's cache-line placement independent of the preceding encoder's size.
+#if defined(__clang__)
+__attribute__((noinline, aligned(64)))
+#else
 __attribute__((noinline))
+#endif
 static int32_t fflz4_compress_one_bit(char *src, char *dst, size_t input_size, size_t capacity, uint32_t limited) {
 	if(limited) {
 		return fflz4_compress_block(src, dst, input_size, capacity, 1, 1, 1, 4, 0, 1, FFLZ4_POSITION_DENSE);
