@@ -92,6 +92,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 #if defined(__clang__) && FFLZ4_LARGE_HASH_EXTRA_BITS == 0
 	short_positions = tagged && tagged_shift == 5;
 #endif
+	uint32_t reuse_word = FFLZ4_LARGE_HASH_EXTRA_BITS == 0 && tagged && extra_bits == 1;
 
 	uint16_t positions[FFLZ4__HASH_SIZE];
 	uint32_t entries[FFLZ4__HASH_SIZE];
@@ -111,6 +112,7 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 	if(input_size >= 13) {
 		size_t search_limit = input_size - 12;
 		size_t match_limit = input_size - 5;
+		uint64_t large_word;
 		uint32_t word;
 		uint32_t product;
 		uint32_t initial_hash = 0;
@@ -148,6 +150,11 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 		while(position <= search_limit) {
 			if(tagged) {
 				product = fflz4_hash_large(src + position, &word, extra_bits);
+
+				if(reuse_word) {
+					memcpy(&large_word, src + position, sizeof(large_word)); // NOTE(peter): Keep the hash input live through the initial match extension.
+
+				}
 
 			}
 
@@ -222,7 +229,19 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 
 				}
 
-				memcpy(&previous_word, src + candidate, sizeof(previous_word));
+				uint64_t first_difference = 0;
+
+				if(reuse_word) {
+					uint64_t history_word;
+
+					memcpy(&history_word, src + candidate, sizeof(history_word));
+					first_difference = large_word ^ history_word;
+					previous_word = (uint32_t)history_word;
+
+				} else {
+					memcpy(&previous_word, src + candidate, sizeof(previous_word));
+
+				}
 
 				// NOTE(peter): Unseeded slots with a zero tag used source position zero as the candidate.
 				if(previous_word == word && offset && (!short_positions || src[position + 4] == src[candidate + 4] || (!candidate && (uint16_t)product == 0 && hash != initial_hash))) {
@@ -230,6 +249,12 @@ static inline int32_t fflz4_compress_block(char *src, char *dst, size_t input_si
 					size_t match_length = 4;
 					size_t match_code;
 					size_t extension;
+
+					if(reuse_word && first_difference) {
+						match_length = (size_t)__builtin_ctzll(first_difference) >> 3;
+						goto match_end;
+
+					}
 
 					while(position + match_length + 8 <= match_limit) {
 						uint64_t current_word;
